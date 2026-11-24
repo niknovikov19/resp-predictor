@@ -60,3 +60,30 @@ In some experiments, predictors may operate on time series.
 Predictors can rely on various packages: numpy, scipy, scikit-learn, pytorch, SINDy, and others.
 
 Examples of predictor functionality are in `experiments/resp_static/predictors` and `experiments/osc_transfer/transfer_mat.demo.py`.
+
+
+## Experiment 1
+
+### Model
+
+The system has the form:
+$$
+y = F \left( \sum_{n=1}^{N} f_n(x_n, w_n) \right),
+$$
+
+where $F$ is scalar-valued function, $x_n$ are input components, and $w_n$ belong to parameters. Other parameters include parametrization of $F$ and $f_n$ (if any).
+
+In the simplest case:
+$$
+f_n(x_n, w_n) = w_n x_n.
+$$
+
+In more advanced cases, for some $n$, $f_n$ can be non-linear by $x_n$.
+
+Function $F$ is a sigmoid centered an zero. Domain of $x_n$ and $y$ is 0 to 10.
+
+### Predictor
+
+We want to train a neural network to predict $\hat{y}$ from $(x_n, w_n)_{n=1}^N$. Use pytorch or sklearn.
+
+Training set should predominantly cover the middle region, where $y$ deviates from 0 and 10. In the first version, we can construct it explicitly. Later, we will train a separate network for determining whether a sample should be used for predictor training (e.g. a normalizing flow characterizing the distribution of $(x_n, w_n)_{n=1}^N$ yielding non-saturated $y$); it will enable active sampling.
