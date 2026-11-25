@@ -19,26 +19,30 @@ from io_fit.code.base import Experiment
 from io_fit.experiments.sigmoid_fit.sampling import (
     TARGET_EDGES, gen_samples_by_w, gen_samples_by_y, plot_summed_drive,
 )
+from io_fit.experiments.sigmoid_fit.sweep import expand_grid, run_sweep
 from io_fit.code.models.analyt_wx_sum_nonlin import AnalytWXSumNonlinModel
 from io_fit.code.predictors.mlp import MLPPredictor
 
 RUN_LABEL = 'run3'
 ARTIFACTS = Path(__file__).resolve().parent / 'artifacts'
 
-# Training-size sweep settings
+# Each grid key takes a sequence of values, including one-value sequences
 RUN_SWEEP = 0
-SWEEP_SIZES = (1000, 2000, 4000, 8000, 16000)
-SWEEP_BUDGET = 'updates'  # 'epochs' or 'updates'
-SWEEP_MAX_UPDATES = 8000
+SWEEP_GRID = {
+    'epochs': (500,),
+    'hidden_sizes': ((1024, 1024),),
+    'learning_rate': (0.001, 0.0001),
+}
 SWEEP_FULL_ARTIFACTS = 1
+SWEEP_PLOT_X = 'learning_rate'  # Use a grid key or None to skip the comparison plot
 
 # Editable defaults matching walkthrough.ipynb
 PARAMS = {
     'model': {'gain': 1, 'n_channels': 4},
     'sampling': {
         'train_sampling': 'by_w',
-        'n_train': 4000,
-        'n_test': 1000,
+        'n_train': 1000,
+        'n_test': 200,
         'input_range': (0, 10),
         'weight_range': (-1, 1),
         'target_edges': (0, 2, 8, 10),
@@ -49,10 +53,10 @@ PARAMS = {
     },
     'predictor': {
         'seed': 9,
-        'hidden_sizes': (256, 256),
-        'learning_rate': 0.001,
+        'hidden_sizes': (1024, 1024),
+        'learning_rate': 0.0001,
         'batch_size': 128,
-        'epochs': 300,
+        'epochs': 1500,
         'report_every': 20,
         'verbose': True,
     },
@@ -125,6 +129,12 @@ def generate_samples(model, n_channels, settings):
     test_rng = np.random.default_rng(settings['test_seed'])
     test_samples = gen_samples_by_w(model, test_rng, settings['n_test'], n_channels, **ranges)
     return {'train': train_samples, 'test': test_samples}
+
+
+def prepare_samples(params):
+    """Generate the datasets specified by one experiment configuration. """
+    model = AnalytWXSumNonlinModel(gain=params['model']['gain'])
+    return generate_samples(model, params['model']['n_channels'], params['sampling'])
 
 
 def save_response_figures(samples, predictions, sampling, settings, folder):
@@ -207,8 +217,10 @@ def save_artifacts(folder, params, samples, predictions, predictor, scores):
                         by_updates=predictor.max_updates is not None)
 
 
-def fit_and_score(samples, params, folder=None):
+def run_fit(params, folder=None, *, samples=None):
     """Fit once, score both sets, and optionally save the full artifacts. """
+    if samples is None:
+        samples = prepare_samples(params)
     predictor = fit_predictor(samples['train'], test_samples=samples['test'],
                               record_history=folder is not None, **params['predictor'])
 
@@ -223,63 +235,12 @@ def fit_and_score(samples, params, folder=None):
     return {'updates': predictor.n_updates, **rmse}
 
 
-def save_size_curve(rows, settings, path):
-    """Plot final training and held-out RMSE against training-set size. """
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(figsize=settings['figsize'])
-    sizes = [row['n_train'] for row in rows]
-    ax.plot(sizes, [row['train_rmse'] for row in rows], marker='o', label='Training')
-    ax.plot(sizes, [row['test_rmse'] for row in rows], marker='o', label='Held-out')
-    ax.set(xlabel='Training samples', ylabel='RMSE', title='RMSE vs. training-set size')
-    ax.set_xscale('log', base=2)
-    ax.set_xticks(sizes, labels=[f'{size:,}' for size in sizes])
-    ax.grid(alpha=0.2)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(path, dpi=settings['dpi'])
-    plt.close(fig)
-
-
-def run_size_sweep(samples, params, folder):
-    """Fit at each training size using prefixes of one shuffled sample pool. """
-    sampling = params['sampling']
-    sweep = params['sweep']
-    pool = samples['train']
-
-    # Shuffle once with a reproducible stream separate from sample generation
-    shuffle_seed, = np.random.SeedSequence(sampling['train_seed']).spawn(1)
-    rng = np.random.default_rng(shuffle_seed)
-    pool = pool.isel(sample=rng.permutation(pool.sizes['sample']))
-
-    # Reuse the held-out set and predictor settings for every fit
-    rows = []
-    for size in sweep['sizes']:
-        print(f'\nTraining size {size}', flush=True)
-        subset = {'train': pool.isel(sample=slice(size)), 'test': samples['test']}
-        fit_params = {**params, 'sampling': {**sampling, 'n_train': size}}
-        fit_folder = folder / 'runs' / f'n_{size}' if sweep['full_artifacts'] else None
-        scores = fit_and_score(subset, fit_params, fit_folder)
-        rows.append({'n_train': size, **scores})
-        print(f"Training RMSE: {scores['train_rmse']:.4f}  Held-out RMSE: {scores['test_rmse']:.4f}")
-
-    # Save the settings, final scores, and learning curve
-    save_params(folder, params)
-    (folder / 'results').mkdir()
-    (folder / 'figures').mkdir()
-    with (folder / 'results' / 'size_sweep.csv').open('w', encoding='utf-8', newline='') as file:
-        writer = csv.DictWriter(file, fieldnames=('n_train', 'updates', 'train_rmse', 'test_rmse'))
-        writer.writeheader()
-        writer.writerows(rows)
-    save_size_curve(rows, params['plots'], folder / 'figures' / 'size_sweep.png')
-
-
-def publish_artifacts(staging, run_dir):
-    """Publish staged files with permissions inherited from the destination. """
-    for file in staging.rglob('*'):
+def publish_artifacts(temp_output_dir, run_dir):
+    """Copy completed files into the final run folder. """
+    for file in temp_output_dir.rglob('*'):
         if not file.is_file():
             continue
-        dest = run_dir / file.relative_to(staging)
+        dest = run_dir / file.relative_to(temp_output_dir)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         # Create the published copy with the destination's permissions
@@ -292,60 +253,64 @@ def publish_artifacts(staging, run_dir):
             pending.unlink(missing_ok=True)
 
 
+def params_hash(params):
+    """Hash the settings used to generate an artifact folder. """
+    payload = json.dumps(params, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()[:10]
+
+
+def fit_name(params):
+    """Keep the main fit settings visible in the artifact folder name. """
+    sampling, predictor = params['sampling'], params['predictor']
+    if predictor.get('max_updates') is None:
+        budget = f"ep_{predictor['epochs']}"
+    else:
+        budget = f"upd_{predictor['max_updates']}"
+    hidden_sizes = predictor.get('hidden_sizes')
+    if hidden_sizes is None:
+        hidden_sizes = MLPPredictor(**predictor).hidden_sizes
+    hidden = '_'.join(map(str, hidden_sizes)) or '0'
+    return (f"{RUN_LABEL}__gen_{sampling['train_sampling']}__n_{sampling['n_train']}"
+            f"__{budget}__bat_{predictor['batch_size']}__lr_{predictor['learning_rate']}"
+            f"__nhid_{hidden}__{params_hash(params)}")
+
+
 class SigmoidFitExperiment(Experiment):
-    """Run the notebook workflow or compare several training-set sizes. """
+    """Run one sigmoid fit or a Cartesian sweep and publish its outputs. """
 
     def run(self) -> None:
-        """Fit, score, and save the experiment with the configured settings. """
-        params = PARAMS
-        if RUN_SWEEP:
-            if not SWEEP_SIZES or any(type(size) is not int or size < 1 for size in SWEEP_SIZES):
-                raise ValueError('Set SWEEP_SIZES to a sequence of positive integers.')
-            if SWEEP_BUDGET not in ('epochs', 'updates'):
-                raise ValueError("Set SWEEP_BUDGET to 'epochs' or 'updates'.")
-            sizes = tuple(sorted(set(SWEEP_SIZES)))
-            predictor = {**params['predictor']}
-            if SWEEP_BUDGET == 'updates':
-                predictor.pop('epochs')
-                predictor['max_updates'] = SWEEP_MAX_UPDATES
-            params = {
-                **params,
-                'sampling': {**params['sampling'], 'n_train': sizes[-1]},
-                'predictor': predictor,
-                'sweep': {'sizes': sizes, 'budget': SWEEP_BUDGET, 'full_artifacts': SWEEP_FULL_ARTIFACTS},
-            }
-        sampling = params['sampling']
-        model = AnalytWXSumNonlinModel(gain=params['model']['gain'])
-        samples = generate_samples(model, params['model']['n_channels'], sampling)
-
-        # Build a stable run name from the editable settings
-        payload = json.dumps(params, sort_keys=True, separators=(',', ':')).encode('utf-8')
-        param_hash = hashlib.sha256(payload).hexdigest()[:10]
-        predictor = params['predictor']
-        if predictor.get('max_updates') is None:
-            budget_label = f"ep_{predictor['epochs']}"
-        else:
-            budget_label = f"upd_{predictor['max_updates']}"
-        hidden_sizes = predictor.get('hidden_sizes')
-        if hidden_sizes is None:
-            hidden_sizes = MLPPredictor(**predictor).hidden_sizes
-        hidden_label = '_'.join(map(str, hidden_sizes)) or '0'
-        size_label = 'sweep' if RUN_SWEEP else f"n_{sampling['n_train']}"
-        run_name = (f"{RUN_LABEL}__gen_{sampling['train_sampling']}__{size_label}"
-                    f"__{budget_label}__bat_{predictor['batch_size']}"
-                    f"__lr_{predictor['learning_rate']}__nhid_{hidden_label}__{param_hash}")
-        run_dir = ARTIFACTS / run_name
-
-        # Finish generating every artifact before replacing a previous run's files
+        """Write outputs to a temporary folder and publish them when complete. """
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=ARTIFACTS) as tmp:
-            staging = Path(tmp)
+            temp_output_dir = Path(tmp)
             if RUN_SWEEP:
-                run_size_sweep(samples, params, staging)
+                name = self._sweep(temp_output_dir)
             else:
-                fit_and_score(samples, params, staging)
-            publish_artifacts(staging, run_dir)
+                name = fit_name(PARAMS)
+                run_fit(PARAMS, temp_output_dir)
+            run_dir = ARTIFACTS / name
+            publish_artifacts(temp_output_dir, run_dir)
         print(f'\nArtifacts saved to {run_dir}')
+
+    def _sweep(self, temp_output_dir):
+        """Prepare shared data and run the configured grid. """
+        trials = expand_grid(PARAMS, SWEEP_GRID, SWEEP_PLOT_X)
+        size = max(params['sampling']['n_train'] for _, params in trials)
+        pool_params = {**PARAMS, 'sampling': {**PARAMS['sampling'], 'n_train': size}}
+        samples = prepare_samples(pool_params)
+        settings = {**PARAMS, 'sweep': {'grid': SWEEP_GRID, 'grid_order': list(SWEEP_GRID),
+                                       'full_artifacts': SWEEP_FULL_ARTIFACTS, 'plot_x': SWEEP_PLOT_X}}
+        save_params(temp_output_dir, settings)
+
+        def fit_trial(trial, params, subset):
+            """Run a grid point with its optional numbered artifact folder. """
+            folder = None
+            if SWEEP_FULL_ARTIFACTS:
+                folder = temp_output_dir / 'runs' / f'{trial:04d}__{fit_name(params)}'
+            return run_fit(params, folder, samples=subset)
+
+        run_sweep(trials, SWEEP_GRID, samples, fit_trial, temp_output_dir, plot_x=SWEEP_PLOT_X)
+        return f'{RUN_LABEL}__sweep__{params_hash(settings)}'
 
 
 if __name__ == '__main__':
