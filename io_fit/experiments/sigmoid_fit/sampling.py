@@ -1,118 +1,128 @@
-"""Generate target-first training cases and independent test cases. """
+"""Generate target-first training samples and independent test samples. """
 
 import numpy as np
 import xarray as xr
 
+from io_fit.code.base import Model
 from io_fit.code.models.analyt_wx_sum_nonlin import AnalytWXSumNonlinModel
 
-TARGET_EDGES = (0, 2, 8, 10)
-TRAIN_FRACTIONS = (0.10, 0.80, 0.10)
+YBAND_EDGES = (0, 2, 8, 10)
+YBAND_FRACTIONS = (0.10, 0.80, 0.10)
 INPUT_RANGE = (0, 10)
 WEIGHT_RANGE = (-1, 1)
 
 
-def _draw_cases(rng: np.random.Generator, n_cases: int, n_channels: int,
-                input_range: tuple, weight_range: tuple) -> xr.Dataset:
+def _draw_samples(rng: np.random.Generator, n_samples: int, n_channels: int,
+                  input_range: tuple, weight_range: tuple) -> xr.Dataset:
     """Draw inputs and signed weights independently from their uniform ranges. """
-    shape = (n_cases, n_channels)
+    shape = (n_samples, n_channels)
     dims = ('sample', 'channel')
     return xr.Dataset(
         data_vars={'x': (dims, rng.uniform(*input_range, size=shape)),
                    'w': (dims, rng.uniform(*weight_range, size=shape))},
-        coords={'sample': np.arange(n_cases), 'channel': np.arange(n_channels)},
+        coords={'sample': np.arange(n_samples), 'channel': np.arange(n_channels)},
     )
 
 
-def _sample_group(model: AnalytWXSumNonlinModel,
-                  rng: np.random.Generator,
-                  n_cases: int,
-                  n_channels: int,
-                  target_range: tuple,
-                  index: int,
-                  input_range: tuple,
-                  weight_range: tuple,
-                  max_attempts: int
-                  ) -> xr.Dataset:
-    """Fill the quota for one output band and one solved weight index. """
+def _sample_band_for_channel(
+        model: AnalytWXSumNonlinModel,
+        rng: np.random.Generator,
+        n_samples: int,
+        n_channels: int,
+        target_range: tuple,
+        derived_chan: int,
+        input_range: tuple,
+        weight_range: tuple,
+        max_sampling_attempts: int
+    ) -> xr.Dataset:
+    """Generate samples in one output band by solving the weight at one channel. """
     low, high = target_range
     low = max(low, np.finfo(float).eps)
     accepted = []
-    remaining = n_cases
+    remaining = n_samples
 
-    # Draw candidates until the quota is filled, rejecting out-of-range weights
-    for _ in range(max_attempts):
+    # Limit sampling attempts separately for each output band and derived channel
+    for _ in range(max_sampling_attempts):
         batch_size = max(4 * remaining, 64)
-        targets = rng.uniform(low, high, batch_size)
-        cases = _draw_cases(rng, batch_size, n_channels, input_range, weight_range)
-        target = xr.DataArray(targets, dims='sample', coords={'sample': cases.sample})
-        solved = model.solve_weight(cases.x, cases.w, target, index).values
-        valid = np.flatnonzero((solved >= weight_range[0]) & (solved <= weight_range[1]))[:remaining]
+        y_draws = rng.uniform(low, high, batch_size)
+        samples = _draw_samples(rng, batch_size, n_channels, input_range, weight_range)
+        sampled_y = xr.DataArray(y_draws, dims='sample', coords={'sample': samples.sample})
+        derived_weights = model.solve_weight(samples.x, samples.w, sampled_y, derived_chan).values
+        in_range = (derived_weights >= weight_range[0]) & (derived_weights <= weight_range[1])
+        valid = np.flatnonzero(in_range)[:remaining]
         if valid.size:
-            selected = cases.isel(sample=valid)
-            selected.w.values[:, index] = solved[valid]
-            selected = selected.assign(target=target.isel(sample=valid),
-                                       solved_channel=('sample', np.full(valid.size, index)))
+            selected = samples.isel(sample=valid)
+            selected.w.values[:, derived_chan] = derived_weights[valid]
+            selected = selected.assign(sampled_y=sampled_y.isel(sample=valid),
+                                       derived_chan=('sample', np.full(valid.size, derived_chan)))
             accepted.append(selected)
             remaining -= valid.size
         if remaining == 0:
             return xr.concat(accepted, dim='sample')
 
-    raise RuntimeError(f'Could not fill the target range {target_range} for channel {index}.')
+    raise RuntimeError(f'Could not fill the target range {target_range} for channel {derived_chan}.')
 
 
-def gen_samples_by_y(model: AnalytWXSumNonlinModel,
-                 rng: np.random.Generator,
-                 n_cases: int,
-                 n_channels: int,
-                 *,
-                 target_edges: tuple = TARGET_EDGES,
-                 fractions: tuple = TRAIN_FRACTIONS,
-                 input_range: tuple = INPUT_RANGE,
-                 weight_range: tuple = WEIGHT_RANGE,
-                 max_attempts: int = 100
-                 ) -> xr.Dataset:
+def gen_samples_by_y(
+        model: AnalytWXSumNonlinModel,
+        rng: np.random.Generator,
+        n_samples: int,
+        n_channels: int,
+        *,
+        yband_edges: tuple = YBAND_EDGES,
+        yband_fractions: tuple = YBAND_FRACTIONS,
+        input_range: tuple = INPUT_RANGE,
+        weight_range: tuple = WEIGHT_RANGE,
+        max_sampling_attempts: int = 100
+    ) -> xr.Dataset:   # x,w: (sample, channel), y: (sample,)
     """Fill the configured band quotas using balanced solved weight indices. """
-    if n_cases < 1 or n_channels < 1:
-        raise ValueError('Use at least one case and one channel.')
+    if n_samples < 1 or n_channels < 1:
+        raise ValueError('Use at least one sample and one channel.')
 
     # Set the output quotas and assign solved indices independently
-    if (len(target_edges) != 4 or target_edges[0] != 0 or target_edges[-1] != 10
-            or not np.all(np.diff(target_edges) > 0)):
+    if (len(yband_edges) != 4 or yband_edges[0] != 0 or yband_edges[-1] != 10
+            or not np.all(np.diff(yband_edges) > 0)):
         raise ValueError('Supply increasing band edges from 0 to 10.')
-    fractions = np.asarray(fractions, dtype=float)
-    if fractions.shape != (3,) or np.any(fractions < 0) or not np.isclose(fractions.sum(), 1):
+    yband_fractions = np.asarray(yband_fractions, dtype=float)
+    fraction_sum = yband_fractions.sum()
+    if (yband_fractions.shape != (3,) or np.any(yband_fractions < 0)
+            or not np.isclose(fraction_sum, 1)):
         raise ValueError('Supply three nonnegative fractions that sum to 1.')
-    quotas = n_cases * (fractions / fractions.sum())
+    quotas = n_samples * (yband_fractions / fraction_sum)
     counts = quotas.astype(int)
-    remainder = n_cases - counts.sum()
+    remainder = n_samples - counts.sum()
     counts[np.argsort(-(quotas - counts), kind='stable')[:remainder]] += 1
     bands = np.repeat(np.arange(3), counts)
-    indices = rng.permutation(np.arange(n_cases) % n_channels)
+    derived_chans = rng.permutation(np.arange(n_samples) % n_channels)
     groups = []
-    for band, bounds in enumerate(zip(target_edges[:-1], target_edges[1:])):
-        for index in range(n_channels):
-            count = np.count_nonzero((bands == band) & (indices == index))
+    for band, bounds in enumerate(zip(yband_edges[:-1], yband_edges[1:])):
+        for derived_chan in range(n_channels):
+            count = np.count_nonzero((bands == band) & (derived_chans == derived_chan))
             if count:
-                groups.append(_sample_group(model, rng, count, n_channels, bounds, index,
-                                            input_range, weight_range, max_attempts))
+                group_samples = _sample_band_for_channel(
+                    model, rng, count, n_channels, bounds, derived_chan,
+                    input_range, weight_range, max_sampling_attempts,
+                )
+                groups.append(group_samples)
 
-    # Interleave the groups and evaluate the reference model on the accepted cases
-    cases = xr.concat(groups, dim='sample').isel(sample=rng.permutation(n_cases))
-    cases = cases.assign_coords(sample=np.arange(n_cases))
-    return cases.assign(y=model.simulate(cases.x, cases[['w']]))
+    # Interleave the groups and evaluate the reference model on the accepted samples
+    samples = xr.concat(groups, dim='sample').isel(sample=rng.permutation(n_samples))
+    samples = samples.assign_coords(sample=np.arange(n_samples))
+    return samples.assign(y=model.simulate(samples.x, samples[['w']]))
 
 
-def gen_samples_by_w(model: AnalytWXSumNonlinModel,
-                rng: np.random.Generator,
-                n_cases: int,
-                n_channels: int,
-                *,
-                input_range: tuple = INPUT_RANGE,
-                weight_range: tuple = WEIGHT_RANGE
-                ) -> xr.Dataset:
+def gen_samples_by_w(
+        model: Model,
+        rng: np.random.Generator,
+        n_samples: int,
+        n_channels: int,
+        *,
+        input_range: tuple = INPUT_RANGE,
+        weight_range: tuple = WEIGHT_RANGE
+    ) -> xr.Dataset:   # x,w: (sample, channel), y: (sample,)
     """Generate reference outputs from unfiltered independent inputs and weights. """
-    cases = _draw_cases(rng, n_cases, n_channels, input_range, weight_range)
-    return cases.assign(y=model.simulate(cases.x, cases[['w']]))
+    samples = _draw_samples(rng, n_samples, n_channels, input_range, weight_range)
+    return samples.assign(y=model.simulate(samples.x, samples[['w']]))   # TODO: work through vectorization
 
 
 def plot_summed_drive(samples: xr.Dataset,
@@ -123,7 +133,7 @@ def plot_summed_drive(samples: xr.Dataset,
                       alpha: float = 0.70,
                       marker_size: float = 9,
                       figsize: tuple = (8.7, 4.2),
-                      target_edges: tuple = TARGET_EDGES,
+                      yband_edges: tuple = YBAND_EDGES,
                       cmap_name: str = 'tab10',
                       drawn_color: str = '#89929e',
                       legend_loc: str = 'best'
@@ -140,8 +150,9 @@ def plot_summed_drive(samples: xr.Dataset,
     drive, response = drive.values, response.values
 
     # Color solved channels separately from independently drawn weights
-    if 'solved_channel' in samples:
-        groups = samples.solved_channel.values
+    chan_var = 'derived_chan' if 'derived_chan' in samples else 'solved_channel'
+    if chan_var in samples:
+        groups = samples[chan_var].values
         channels = samples.channel.values
         cmap = plt.get_cmap(cmap_name)
         colors = [cmap(i % cmap.N) for i in range(len(channels))]
@@ -161,7 +172,7 @@ def plot_summed_drive(samples: xr.Dataset,
     ax.set(xlabel=r'Summed input $\sum_n w_n x_n$', ylabel=ylabel,
            title='Response vs. summed input')
     ax.grid(alpha=0.2)
-    for boundary in target_edges[1:-1]:
+    for boundary in yband_edges[1:-1]:
         ax.axhline(boundary, color='#57616f', alpha=0.55, ls='--', lw=0.9)
 
     # Use the same group colors for the legend

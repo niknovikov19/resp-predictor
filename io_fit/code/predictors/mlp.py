@@ -48,13 +48,13 @@ class MLPPredictor(IOPredictor):
             test_data=None,
             record_history: bool = False
             ) -> None:
-        """Fit the network using aligned cases and training-set normalization. """
+        """Fit the network using aligned samples and training-set normalization. """
         x, y = xr.align(x.transpose('sample', 'feature'), y.transpose('sample'), join='exact')
         n_samples = y.sizes['sample']
         if n_samples == 0:
             raise ValueError('Use at least one training sample.')
 
-        # Standardize the inputs and target using the training cases
+        # Standardize the inputs and target using the training samples
         x_mean = x.values.mean(axis=0)
         x_scale = x.values.std(axis=0)
         x_scale[x_scale == 0] = 1

@@ -4,8 +4,8 @@
 
 | Term | Definition |
 | --- | --- |
-| Input $x$ | The quantities that specify a prediction case, such as input activity levels or features of an oscillatory drive. |
-| Primary parameters $s$ | Parameters that specify the model configuration for a case. |
+| Input $x$ | The quantities that specify a prediction sample, such as input activity levels or features of an oscillatory drive. |
+| Primary parameters $s$ | Parameters that specify the model configuration for a sample. |
 | Derived parameters $d$ | Internal parameters determined by $s$ or sampled from a distribution given $s$. A draw of $d$ specifies a model realization. |
 | Signal | A time-dependent input $u(t)$ supplied to the simulator or output $v(t)$ produced by it. |
 | Reference output $y$ | The target quantity obtained from the Model, directly or by measuring its response. |
@@ -22,7 +22,7 @@ $$
 y = F(x,s,d).
 $$
 
-With deterministic derived parameters $d=d(s)$, this reduces to a function of $(x,s)$. A toy function can supply $y$ directly. For a time-dependent model, $U$ maps the case input to a simulator input signal, $M$ generates the output signal, and a measurement $Q$ produces the reference quantity.
+With deterministic derived parameters $d=d(s)$, this reduces to a function of $(x,s)$. A toy function can supply $y$ directly. For a time-dependent model, $U$ maps the sample input to a simulator input signal, $M$ generates the output signal, and a measurement $Q$ produces the reference quantity.
 
 $$
 u = U(x), \qquad v = M(u,s,d), \qquad y = Q(u,v).
@@ -65,13 +65,13 @@ The Model and IOPredictor are loosely coupled through the prediction problem and
 
 ### 4.3. Experiment
 
-The Experiment specifies the Model, the cases and parameters available to each predictor, the reference quantity and its measurement, and the evaluation criteria. It coordinates reference simulations and predictor construction or fitting. It compares predictions against reference outputs on a common set of evaluation cases.
+The Experiment specifies the Model, the samples and parameters available to each predictor, the reference quantity and its measurement, and the evaluation criteria. It coordinates reference simulations and predictor construction or fitting. It compares predictions against reference outputs on a common set of evaluation samples.
 
 The Experiment owns simulation results. It can keep results in memory for inexpensive runs or retain them for reuse when simulation cost limits the number of runs. An Experiment that delegates simulations to a remote scheduler such as Slurm can resume from the completed results.
 
 ## 5. Shared data representation
 
-Inputs, reference outputs, and predictions use xarray. Named dimensions and coordinates identify cases and quantities and, for signals, represent time. Point predictions and their reference targets use compatible labels so the Experiment can compare corresponding values.
+Inputs, reference outputs, and predictions use xarray. Named dimensions and coordinates identify samples and quantities and, for signals, represent time. Point predictions and their reference targets use compatible labels so the Experiment can compare corresponding values.
 
 ## 6. First reference experiment
 
