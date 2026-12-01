@@ -12,13 +12,14 @@ import xarray as xr
 from io_fit.code.predictors.mlp import MLPPredictor
 
 from .fit import prepare_samples, run_fit
+from .param_defs import FitParams, MLPPredParams, WXSampleParams
 
 METRICS = ('updates', 'train_rmse', 'test_rmse')
 
 
 def build_grid_coords(
-        grid: Mapping[str, Sequence[object]]
-    ) -> dict[str, list[int | float] | list[str]]:
+        grid: Mapping[str, Sequence[object]]  # parameter name to nonempty list or tuple of sweep values
+    ) -> dict[str, list[int | float] | list[str]]:  # parameter name to 1D coordinate labels
     """Build one xarray coordinate list per sweep parameter, using numbers or string labels. """
     coords: dict[str, list[int | float] | list[str]] = {}
     for key, values in grid.items():
@@ -37,7 +38,10 @@ def build_grid_coords(
     return coords
 
 
-def expand_grid(params, grid):
+def expand_grid(
+        params: FitParams,
+        grid: Mapping[str, Sequence[object]]  # e.g. {'n_train': (100, 500), 'hidden_sizes': ((32,), (64, 64))}
+    ) -> list[tuple[dict[str, object], FitParams]]:  # (swept values, resolved fit parameters) per combination
     """Apply each combination of grid values to the fixed experiment settings. """
     keys = (set(signature(MLPPredictor).parameters) - {'epochs'}) | {'n_train'}
     if 'epochs' in grid:
@@ -45,17 +49,18 @@ def expand_grid(params, grid):
     if not grid or any(key not in keys for key in grid):
         raise ValueError('Use predictor settings or n_train as sweep keys.')
 
-    fit_params_grid = []
+    fit_params_grid: list[tuple[dict[str, object], FitParams]] = []
     for values in product(*grid.values()):
         swept_values = dict(zip(grid, values))
         n_train = swept_values.get('n_train', params['sampling']['n_train'])
         if type(n_train) is not int or n_train < 1:
             raise ValueError('Use positive integers for n_train.')
-        sampling = {**params['sampling'], 'n_train': n_train}
+        sampling: WXSampleParams = {**params['sampling'], 'n_train': n_train}
         predictor = {**params['predictor'], **{key: swept_values[key] for key in grid if key != 'n_train'}}
         if type(predictor.get('hidden_sizes')) is int:
             predictor['hidden_sizes'] = (predictor['hidden_sizes'],)
-        fit_params_grid.append((swept_values, {**params, 'sampling': sampling, 'predictor': predictor}))
+        fit_params: FitParams = {**params, 'sampling': sampling, 'predictor': cast(MLPPredParams, predictor)}
+        fit_params_grid.append((swept_values, fit_params))
     return fit_params_grid
 
 

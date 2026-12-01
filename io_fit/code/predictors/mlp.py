@@ -1,6 +1,7 @@
 """A reusable PyTorch MLP for labeled feature arrays and scalar targets. """
 
-from typing import Optional
+from collections.abc import Callable
+from typing import Literal, Optional, TypedDict
 
 import torch
 import xarray as xr
@@ -9,11 +10,23 @@ from torch import nn
 from ..base import IOPredictor
 
 
+GainFn = Literal['relu', 'softplus', 'tanh', 'gelu']
+DEFAULT_GAIN_FN: GainFn = 'relu'
+_GAIN_MODULES = {'relu': nn.ReLU, 'softplus': nn.Softplus, 'tanh': nn.Tanh, 'gelu': nn.GELU}
+
+
+class FitReport(TypedDict):
+    epoch: int
+    updates: int
+    train_rmse: float
+    test_rmse: Optional[float]
+
+
 class MLPPredictor(IOPredictor):
     """Fit a point predictor to a feature array with sample and feature dimensions. """
 
     def __init__(self, width: int = 64, epochs: int = 100, seed: int = 0, verbose: bool = False,
-                 *, hidden_sizes=None, learning_rate: float = 0.003,
+                 *, hidden_sizes=None, gain_fn: GainFn = DEFAULT_GAIN_FN, learning_rate: float = 0.003,
                  batch_size: int = 128, report_every: int = 10, max_updates: Optional[int] = None):
         """Set the network architecture, optimizer settings, and report interval. """
         self.hidden_sizes = (width, width) if hidden_sizes is None else tuple(hidden_sizes)
@@ -21,6 +34,9 @@ class MLPPredictor(IOPredictor):
             raise ValueError('Use positive layer sizes and training settings.')
         if max_updates is not None and (type(max_updates) is not int or max_updates < 1):
             raise ValueError('Use a positive integer update limit.')
+        if gain_fn not in _GAIN_MODULES:
+            raise ValueError(f"Use one of these gain functions: {', '.join(_GAIN_MODULES)}.")
+        self.gain_fn = gain_fn
         self.learning_rate = learning_rate
         self.batch_size = batch_size
         self.report_every = report_every
@@ -35,9 +51,10 @@ class MLPPredictor(IOPredictor):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(self.seed)
             sizes = (n_features, *self.hidden_sizes)
+            gain_module = _GAIN_MODULES[self.gain_fn]
             layers = []
             for in_size, out_size in zip(sizes[:-1], sizes[1:]):
-                layers.extend((nn.Linear(in_size, out_size), nn.ReLU()))
+                layers.extend((nn.Linear(in_size, out_size), gain_module()))
             return nn.Sequential(*layers, nn.Linear(sizes[-1], 1))
 
     def fit(self,
@@ -46,7 +63,8 @@ class MLPPredictor(IOPredictor):
             s: Optional[xr.Dataset] = None,
             *,
             test_data=None,
-            record_history: bool = False
+            record_history: bool = False,
+            on_report: Optional[Callable[[FitReport], None]] = None
             ) -> None:
         """Fit the network using aligned samples and training-set normalization. """
         x, y = xr.align(x.transpose('sample', 'feature'), y.transpose('sample'), join='exact')
@@ -64,7 +82,7 @@ class MLPPredictor(IOPredictor):
         target = torch.as_tensor((y.values - y_mean) / y_scale, dtype=torch.float32)
 
         # Use the training normalization for held-out evaluation
-        report_metrics = self.verbose or record_history
+        report_metrics = self.verbose or record_history or on_report is not None
         if report_metrics and test_data is not None:
             test_x, test_y = test_data
             test_x, test_y = xr.align(test_x.transpose('sample', 'feature'),
@@ -114,9 +132,12 @@ class MLPPredictor(IOPredictor):
                     if test_data is not None:
                         test_rmse = loss_fn(net(test_features).squeeze(-1), test_target).sqrt().item() * y_scale
                 net.train()
+                metrics: FitReport = {'epoch': epoch, 'updates': updates,
+                                      'train_rmse': train_rmse, 'test_rmse': test_rmse}
                 if record_history:
-                    history.append({'epoch': epoch, 'updates': updates,
-                                    'train_rmse': train_rmse, 'test_rmse': test_rmse})
+                    history.append(metrics)
+                if on_report is not None:
+                    on_report(metrics.copy())
                 if self.verbose:
                     message = f'Epoch {epoch:3d}/{epochs}'
                     if self.max_updates is not None:
@@ -140,6 +161,7 @@ class MLPPredictor(IOPredictor):
             raise RuntimeError('Fit the predictor before saving.')
         torch.save({
             'hidden_sizes': self.hidden_sizes,
+            'gain_fn': self.gain_fn,
             'state_dict': self.net.state_dict(),
             'features': self.feature_index.tolist(),
             'x_mean': torch.as_tensor(self.x_mean),
@@ -152,7 +174,8 @@ class MLPPredictor(IOPredictor):
     def load(cls, path):
         """Restore a saved predictor for inference on CPU. """
         checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-        predictor = cls(hidden_sizes=checkpoint['hidden_sizes'])
+        predictor = cls(hidden_sizes=checkpoint['hidden_sizes'],
+                        gain_fn=checkpoint.get('gain_fn', DEFAULT_GAIN_FN))
         features = checkpoint['features']
         predictor.feature_index = xr.IndexVariable('feature', features).to_index()
         predictor.x_mean = checkpoint['x_mean'].numpy()

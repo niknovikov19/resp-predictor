@@ -2,6 +2,10 @@
 
 from typing import Iterable, Literal, Mapping, Optional, TypedDict, cast
 
+from typing_extensions import NotRequired
+
+from io_fit.code.predictors.mlp import GainFn
+
 
 class WXModelParams(TypedDict):
     gain: float
@@ -11,6 +15,7 @@ class WXModelParams(TypedDict):
 class MLPPredParams(TypedDict, total=False):
     width: int
     hidden_sizes: Optional[Iterable[int]]
+    gain_fn: GainFn
 
     epochs: int
     learning_rate: float
@@ -35,6 +40,13 @@ class WXSampleParams(TypedDict):
 
     train_seed: int
     test_seed: int
+
+
+class FitParams(TypedDict):
+    model: WXModelParams
+    sampling: WXSampleParams
+    predictor: MLPPredParams
+    plots: NotRequired[Mapping[str, object]]
 
 
 def get_train_sampling_method(sample_params: Mapping[str, object]) -> Literal['by_w', 'by_y']:
