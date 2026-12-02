@@ -1,6 +1,7 @@
 """A reusable PyTorch MLP for labeled feature arrays and scalar targets. """
 
 from collections.abc import Callable
+from math import isfinite
 from typing import Literal, Optional, TypedDict
 
 import torch
@@ -26,7 +27,8 @@ class MLPPredictor(IOPredictor):
     """Fit a point predictor to a feature array with sample and feature dimensions. """
 
     def __init__(self, width: int = 64, epochs: int = 100, seed: int = 0, verbose: bool = False,
-                 *, hidden_sizes=None, gain_fn: GainFn = DEFAULT_GAIN_FN, learning_rate: float = 0.003,
+                 *, hidden_sizes=None, gain_fn: GainFn = DEFAULT_GAIN_FN,
+                 learning_rate: float = 0.003, weight_decay: float = 0,
                  batch_size: int = 128, report_every: int = 10, max_updates: Optional[int] = None):
         """Set the network architecture, optimizer settings, and report interval. """
         self.hidden_sizes = (width, width) if hidden_sizes is None else tuple(hidden_sizes)
@@ -34,10 +36,13 @@ class MLPPredictor(IOPredictor):
             raise ValueError('Use positive layer sizes and training settings.')
         if max_updates is not None and (type(max_updates) is not int or max_updates < 1):
             raise ValueError('Use a positive integer update limit.')
+        if not isfinite(weight_decay) or weight_decay < 0:
+            raise ValueError('Use a finite, nonnegative weight_decay.')
         if gain_fn not in _GAIN_MODULES:
             raise ValueError(f"Use one of these gain functions: {', '.join(_GAIN_MODULES)}.")
         self.gain_fn = gain_fn
         self.learning_rate = learning_rate
+        self.weight_decay = weight_decay
         self.batch_size = batch_size
         self.report_every = report_every
         self.epochs = epochs
@@ -95,7 +100,7 @@ class MLPPredictor(IOPredictor):
         # Fit by mean squared error on shuffled batches
         net = self._make_net(x.sizes['feature'])
         rng = torch.Generator().manual_seed(self.seed)
-        optimizer = torch.optim.Adam(net.parameters(), lr=self.learning_rate)
+        optimizer = torch.optim.Adam(net.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)
         loss_fn = nn.MSELoss()
         history = []
         updates = 0

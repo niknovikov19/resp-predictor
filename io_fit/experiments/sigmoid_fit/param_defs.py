@@ -19,6 +19,7 @@ class MLPPredParams(TypedDict, total=False):
 
     epochs: int
     learning_rate: float
+    weight_decay: float
     batch_size: int
     max_updates: Optional[int]
 
