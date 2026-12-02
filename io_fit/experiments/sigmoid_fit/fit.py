@@ -7,7 +7,7 @@ import numpy as np
 import xarray as xr
 
 from io_fit.code.models.analyt_wx_sum_nonlin import AnalytWXSumNonlinModel
-from io_fit.code.predictors.mlp import FitReport, MLPPredictor
+from io_fit.code.predictors.mlp import FitReport, MLPPredictor, NormReportMode
 
 from .param_defs import MLPPredParams, WXModelParams, WXSampleParams, get_train_sampling_method
 from .sampling import YBAND_EDGES, gen_samples_by_w, gen_samples_by_y
@@ -30,6 +30,7 @@ def fit_predictor(
         *,
         test_samples: Optional[xr.Dataset] = None,
         record_history=False,
+        norm_report: Optional[NormReportMode] = None,
         on_report: Optional[Callable[[FitReport], None]] = None
     ) -> MLPPredictor:
     """Train an MLP to predict reference outputs y from inputs x and weights w. """
@@ -37,7 +38,7 @@ def fit_predictor(
     features = pack_xw_features(train_samples)
     test_data = None if test_samples is None else (pack_xw_features(test_samples), test_samples.y)
     predictor.fit(features, train_samples.y, test_data=test_data, record_history=record_history,
-                  on_report=on_report)
+                  norm_report=norm_report, on_report=on_report)
     return predictor
 
 
@@ -136,13 +137,14 @@ def run_fit(
         pred_params: MLPPredParams,
         *,
         samples: Optional[dict[str, xr.Dataset]] = None,
+        norm_report: Optional[NormReportMode] = None,
         on_report: Optional[Callable[[FitReport], None]] = None
     ) -> dict:
     """Train one predictor and return its samples, predictions, scores, and history. """
     if samples is None:
         samples = prepare_samples(model_params, sample_params)
     predictor = fit_predictor(samples['train'], pred_params, test_samples=samples['test'],
-                              record_history=True, on_report=on_report)
+                              record_history=True, norm_report=norm_report, on_report=on_report)
 
     # Score predictions after the final optimizer update
     yband_edges = sample_params['yband_edges']

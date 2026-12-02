@@ -4,7 +4,7 @@ from typing import Iterable, Literal, Mapping, Optional, TypedDict, cast
 
 from typing_extensions import NotRequired
 
-from io_fit.code.predictors.mlp import GainFn
+from io_fit.code.predictors.mlp import GainFn, HessianMethod
 
 
 class WXModelParams(TypedDict):
@@ -20,6 +20,13 @@ class MLPPredParams(TypedDict, total=False):
     epochs: int
     learning_rate: float
     weight_decay: float
+    beta1: float
+    beta2: float
+    eps: float
+    amsgrad: bool
+    grad_penalty_weight: float
+    hessian_penalty_weight: float
+    hessian_method: HessianMethod
     batch_size: int
     max_updates: Optional[int]
 

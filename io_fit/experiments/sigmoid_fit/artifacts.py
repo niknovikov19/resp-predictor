@@ -86,10 +86,14 @@ def save_fit(folder, run_label, params, fit_result):
         print(f'\n{split.title()} RMSE\n{bands.to_string()}')
 
     # Persist full-precision checkpoint metrics and render all figures
+    history = fit_result['history']
+    fields = ('epoch', 'updates', 'train_rmse', 'test_rmse')
+    norm_fields = ('jacobian_norm_sq', 'hessian_norm_sq', 'param_norm_sq')
+    fields += tuple(name for name in norm_fields if any(name in row for row in history))
     with (folder / 'results' / 'epoch_metrics.csv').open('w', encoding='utf-8', newline='') as file:
-        writer = csv.DictWriter(file, fieldnames=('epoch', 'updates', 'train_rmse', 'test_rmse'))
+        writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(fit_result['history'])
+        writer.writerows(history)
     save_response_figures(samples, predictions, params['sampling'], params['plots'], folder / 'figures')
     save_training_curve(fit_result['history'], params['plots'], folder / 'figures' / 'training_rmse.png',
                         by_updates=predictor.max_updates is not None)
