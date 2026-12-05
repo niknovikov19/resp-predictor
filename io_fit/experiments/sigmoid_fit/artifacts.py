@@ -48,6 +48,8 @@ def save_training_curve(history, settings, path, *, by_updates=False):
 
     fig, ax = plt.subplots(figsize=settings['figsize'])
     key, label = ('updates', 'Adam updates') if by_updates else ('epoch', 'Epoch')
+    if by_updates and history and 'skipped_steps' in history[-1]:
+        label = 'Adam step attempts'
     steps = [row[key] for row in history]
     for split in ('train', 'test'):
         ax.plot(steps, [row[f'{split}_rmse'] for row in history], marker='.', label=split.title())
@@ -88,8 +90,9 @@ def save_fit(folder, run_label, params, fit_result):
     # Persist full-precision checkpoint metrics and render all figures
     history = fit_result['history']
     fields = ('epoch', 'updates', 'train_rmse', 'test_rmse')
-    norm_fields = ('jacobian_norm_sq', 'hessian_norm_sq', 'param_norm_sq')
-    fields += tuple(name for name in norm_fields if any(name in row for row in history))
+    optional_fields = ('jacobian_norm_sq', 'hessian_norm_sq', 'param_norm_sq',
+                       'backtracked_steps', 'skipped_steps')
+    fields += tuple(name for name in optional_fields if any(name in row for row in history))
     with (folder / 'results' / 'epoch_metrics.csv').open('w', encoding='utf-8', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()

@@ -1,10 +1,10 @@
 """Parameter dictionaries for the sigmoid fitting experiment. """
 
-from typing import Iterable, Literal, Mapping, Optional, TypedDict, cast
+from typing import Iterable, Literal, Mapping, Optional, Sequence, TypedDict, cast
 
 from typing_extensions import NotRequired
 
-from io_fit.code.predictors.mlp import GainFn, HessianMethod
+from io_fit.code.predictors.mlp import AdamStateField, GainFn, HessianMethod
 
 
 class WXModelParams(TypedDict):
@@ -13,6 +13,7 @@ class WXModelParams(TypedDict):
 
 
 class MLPPredParams(TypedDict, total=False):
+    device: str
     width: int
     hidden_sizes: Optional[Iterable[int]]
     gain_fn: GainFn
@@ -27,6 +28,8 @@ class MLPPredParams(TypedDict, total=False):
     grad_penalty_weight: float
     hessian_penalty_weight: float
     hessian_method: HessianMethod
+    step_reject_rel_tol: Optional[float]
+    step_reject_keep_adam_state: Sequence[AdamStateField]
     batch_size: int
     max_updates: Optional[int]
 
