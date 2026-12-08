@@ -114,5 +114,6 @@ def run_sweep(params, grid, *, on_fit=None):
         if on_fit is not None:
             on_fit(exp_number, fit_params, fit_result)
         print(f"Training RMSE: {fit_result['train_rmse']:.4f}  Held-out RMSE: {fit_result['test_rmse']:.4f}")
+        del fit_result
 
     return build_sweep_dataset(coords, fit_results)

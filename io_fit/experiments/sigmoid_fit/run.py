@@ -44,6 +44,7 @@ PARAMS = {
         'test_seed': 8,
     },
     'predictor': {
+        # 'device': 'cuda',  # Use an NVIDIA GPU
         'seed': 9,
         'hidden_sizes': (1024, 1024),
         'learning_rate': 0.0005,

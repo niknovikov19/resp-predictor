@@ -1,5 +1,6 @@
 """A reusable PyTorch MLP for labeled feature arrays and scalar targets. """
 
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from math import isfinite
@@ -23,6 +24,7 @@ _GAIN_MODULES = {'relu': nn.ReLU, 'softplus': nn.Softplus, 'tanh': nn.Tanh, 'gel
 
 PARAMETER_ONLY_BACKWARD = True
 DEFER_METRIC_READS = False
+ASYNC_METRIC_READS = False
 PRECOMPUTE_SHUFFLES = False
 FUSED_ADAM = False
 CUDA_GRAPHS = False
@@ -45,9 +47,9 @@ class FitReport(TrainingNorms):
     skipped_steps: NotRequired[int]
 
 
-def _report_scalar(value: torch.Tensor) -> _ReportScalar:
+def _report_scalar(value: torch.Tensor, defer_reads: bool) -> _ReportScalar:
     """Keep a detached scalar on-device or read it immediately. """
-    return value.detach() if DEFER_METRIC_READS else value.item()
+    return value.detach() if defer_reads else value.item()
 
 
 def _hutchinson_hessian_sq(
@@ -69,7 +71,8 @@ def _derivative_penalty(
         features: torch.Tensor,  # (sample, feature), standardized
         grad_weight: float, hessian_weight: float,
         *, hutchinson_signs: Optional[torch.Tensor] = None,
-        norms: Optional[dict[str, _ReportScalar]] = None, create_graph: bool = True
+        norms: Optional[dict[str, _ReportScalar]] = None, create_graph: bool = True,
+        defer_reads: bool = False
     ) -> torch.Tensor:
     """Return weighted squared input derivatives and optionally record the unweighted norms. """
     # The network predicts each sample independently, so summing preserves its input derivatives
@@ -80,7 +83,7 @@ def _derivative_penalty(
         jacobian_sq = gradient.square().sum(dim=-1).mean()
         penalty = grad_weight * jacobian_sq
         if norms is not None:
-            norms['jacobian_norm_sq'] = _report_scalar(jacobian_sq)
+            norms['jacobian_norm_sq'] = _report_scalar(jacobian_sq, defer_reads)
 
     if hessian_weight and gradient.requires_grad:
         if hutchinson_signs is not None:
@@ -96,7 +99,7 @@ def _derivative_penalty(
                     hessian_sq = hessian_sq + row.square().sum(dim=-1).mean()
         penalty = penalty + hessian_weight * hessian_sq
         if norms is not None:
-            norms['hessian_norm_sq'] = _report_scalar(hessian_sq)
+            norms['hessian_norm_sq'] = _report_scalar(hessian_sq, defer_reads)
     return penalty
 
 
@@ -171,7 +174,8 @@ class MLPPredictor(IOPredictor):
             features: torch.Tensor,  # (sample, feature), standardized
             target: torch.Tensor,  # (sample,), standardized
             hutchinson_signs: Optional[torch.Tensor],
-            *, norms: Optional[dict[str, _ReportScalar]] = None, create_graph: bool = True
+            *, norms: Optional[dict[str, _ReportScalar]] = None, create_graph: bool = True,
+            defer_reads: bool = False
         ) -> torch.Tensor:
         """Compute standardized minibatch MSE plus the enabled derivative penalties. """
         prediction = net(features).squeeze(-1)
@@ -180,7 +184,7 @@ class MLPPredictor(IOPredictor):
             loss = loss + _derivative_penalty(prediction, features,
                                               self.grad_penalty_weight, self.hessian_penalty_weight,
                                               hutchinson_signs=hutchinson_signs, norms=norms,
-                                              create_graph=create_graph)
+                                              create_graph=create_graph, defer_reads=defer_reads)
         return loss
 
     def _adam_objective(self, loss: torch.Tensor, parameters: Sequence[nn.Parameter]) -> float:
@@ -286,6 +290,8 @@ class MLPPredictor(IOPredictor):
         # Use the training normalization for held-out evaluation
         report_metrics = self.verbose or record_history or on_report is not None
         report_norms = norm_report is not None and (record_history or on_report is not None)
+        async_reads = report_metrics and device.type == 'cuda' and ASYNC_METRIC_READS
+        defer_reads = DEFER_METRIC_READS or async_reads
         if report_metrics and test_data is not None:
             test_x, test_y = test_data
             test_x, test_y = xr.align(test_x.transpose('sample', 'feature'),
@@ -323,6 +329,41 @@ class MLPPredictor(IOPredictor):
             budget = f'{self.max_updates} {unit}'
         if self.verbose:
             print(f'Training MLP on {device} with {n_samples} samples for {budget}.', flush=True)
+
+        # Reserve one pinned row per possible checkpoint and keep each row until its copy completes
+        report_buffer = None
+        pending_reports: deque[tuple[torch.cuda.Event, torch.Tensor, tuple[str, ...], FitReport]] = deque()
+        report_index = 0
+        if async_reads:
+            report_buffer = torch.empty((epochs // self.report_every + 2, len(TrainingNorms.__annotations__) + 2),
+                                        dtype=torch.float64, device='cpu', pin_memory=True)
+
+        def publish_report(metrics: FitReport, values: dict[str, float]) -> None:
+            """Publish completed CPU metrics to history, the callback, and the progress log. """
+            train_rmse = values.pop('train_rmse') * y_scale
+            test_rmse = values.pop('test_rmse', None)
+            if test_rmse is not None:
+                test_rmse *= y_scale
+            metrics.update(train_rmse=train_rmse, test_rmse=test_rmse)
+            metrics.update(cast(TrainingNorms, values))
+            if record_history:
+                history.append(metrics)
+            if on_report is not None:
+                on_report(metrics.copy())
+            if self.verbose:
+                message = f"Epoch {metrics['epoch']:3d}/{epochs}"
+                if self.max_updates is not None:
+                    message += f"  {unit.capitalize()} {metrics['updates']}/{self.max_updates}"
+                message += f'  Training RMSE: {train_rmse:.4f}'
+                if test_rmse is not None:
+                    message += f'  Test RMSE: {test_rmse:.4f}'
+                print(message, flush=True)
+
+        def publish_ready_reports() -> None:
+            """Read pinned rows in order once their copies have completed. """
+            while pending_reports and pending_reports[0][0].query():
+                _, row, names, metrics = pending_reports.popleft()
+                publish_report(metrics, dict(zip(names, row.tolist())))
 
         # Preserve the seeded CPU shuffle sequence with one transfer when requested
         orders = None
@@ -394,14 +435,16 @@ class MLPPredictor(IOPredictor):
                         if hutchinson_rng is not None:
                             signs = torch.empty_like(batch_features)
                             signs.bernoulli_(0.5, generator=hutchinson_rng).mul_(2).sub_(1)
-                        loss = self._batch_loss(net, batch_features, batch_target, signs, norms=norms)
+                        loss = self._batch_loss(net, batch_features, batch_target, signs,
+                                                norms=norms, defer_reads=defer_reads)
 
                         # Measure the parameters before the update, alongside the derivative norms
                         if norms is not None:
                             with torch.no_grad():
-                                norms['param_norm_sq'] = _report_scalar(sum(p.square().sum() for p in params))
+                                norms['param_norm_sq'] = _report_scalar(sum(p.square().sum() for p in params),
+                                                                        defer_reads)
                             measured_samples += len(batch)
-                            if DEFER_METRIC_READS:
+                            if defer_reads:
                                 norm_rows.append((len(batch), cast(dict[str, torch.Tensor], norms)))
                             else:
                                 for name, value in cast(dict[str, float], norms).items():
@@ -418,54 +461,59 @@ class MLPPredictor(IOPredictor):
                     if budget_reached:
                         break
             if report:
-                if training_stream is not None:
-                    caller_stream.wait_stream(training_stream)
-                # Score both sets with the same checkpoint parameters
-                net.eval()
-                with torch.inference_mode():
-                    train_error = _report_scalar(mse_loss(net(features).squeeze(-1), target).sqrt())
-                    test_error = None
-                    if test_data is not None:
-                        test_error = _report_scalar(mse_loss(net(test_features).squeeze(-1), test_target).sqrt())
-                net.train()
-
-                # Deliver Python scalars to history and callbacks with one device read when deferred
-                if DEFER_METRIC_READS:
-                    weighted_norms: dict[str, torch.Tensor] = {}
-                    for count, row in norm_rows:
-                        for name, value in row.items():
-                            weighted_norms[name] = weighted_norms.get(name, 0) + value.double() * count
-                    scalars = {name: value / measured_samples for name, value in weighted_norms.items()}
-                    scalars['train_rmse'] = cast(torch.Tensor, train_error)
-                    if test_error is not None:
-                        scalars['test_rmse'] = cast(torch.Tensor, test_error)
-                    values = dict(zip(scalars, torch.stack(tuple(scalars.values())).cpu().tolist()))
-                    train_error = values.pop('train_rmse')
-                    test_error = values.pop('test_rmse', None)
-                else:
-                    values = {name: total / measured_samples for name, total in norm_totals.items()}
-                train_rmse = cast(float, train_error) * y_scale
-                test_rmse = None if test_error is None else cast(float, test_error) * y_scale
-                metrics: FitReport = {'epoch': epoch, 'updates': updates,
-                                      'train_rmse': train_rmse, 'test_rmse': test_rmse}
+                metrics: FitReport = {'epoch': epoch, 'updates': updates, 'train_rmse': 0, 'test_rmse': None}
                 if step_reject_rel_tol is not None:
                     metrics['backtracked_steps'] = backtracked_steps
                     metrics['skipped_steps'] = skipped_steps
-                metrics.update(cast(TrainingNorms, values))
-                if record_history:
-                    history.append(metrics)
-                if on_report is not None:
-                    on_report(metrics.copy())
-                if self.verbose:
-                    message = f'Epoch {epoch:3d}/{epochs}'
-                    if self.max_updates is not None:
-                        message += f'  {unit.capitalize()} {updates}/{self.max_updates}'
-                    message += f'  Training RMSE: {train_rmse:.4f}'
-                    if test_rmse is not None:
-                        message += f'  Test RMSE: {test_rmse:.4f}'
-                    print(message, flush=True)
-                if training_stream is not None:
-                    training_stream.wait_stream(caller_stream)
+
+                # Async reporting stays on the training stream, ordered with optimizer updates
+                report_stream = (torch.cuda.stream(training_stream)
+                                 if async_reads and training_stream is not None else nullcontext())
+                with torch.profiler.record_function('fit report metrics'), report_stream:
+                    if training_stream is not None and not async_reads:
+                        caller_stream.wait_stream(training_stream)
+                    net.eval()
+                    with torch.inference_mode():
+                        train_error = _report_scalar(mse_loss(net(features).squeeze(-1), target).sqrt(), defer_reads)
+                        test_error = None
+                        if test_data is not None:
+                            test_error = _report_scalar(mse_loss(net(test_features).squeeze(-1), test_target).sqrt(),
+                                                        defer_reads)
+                    net.train()
+
+                    if defer_reads:
+                        weighted_norms: dict[str, torch.Tensor] = {}
+                        for count, row_norms in norm_rows:
+                            for name, value in row_norms.items():
+                                weighted_norms[name] = weighted_norms.get(name, 0) + value.double() * count
+                        scalars = {name: value / measured_samples for name, value in weighted_norms.items()}
+                        scalars['train_rmse'] = cast(torch.Tensor, train_error)
+                        if test_error is not None:
+                            scalars['test_rmse'] = cast(torch.Tensor, test_error)
+                        packed = torch.stack(tuple(scalars.values()))
+                        if report_buffer is not None:
+                            row = report_buffer[report_index, :len(scalars)]
+                            row.copy_(packed.double(), non_blocking=True)
+                            event = torch.cuda.current_stream(device).record_event()
+                            pending_reports.append((event, row, tuple(scalars), metrics))
+                            report_index += 1
+                        else:
+                            publish_report(metrics, dict(zip(scalars, packed.cpu().tolist())))
+                    else:
+                        values = {name: total / measured_samples for name, total in norm_totals.items()}
+                        values['train_rmse'] = cast(float, train_error)
+                        if test_error is not None:
+                            values['test_rmse'] = cast(float, test_error)
+                        publish_report(metrics, values)
+                    if training_stream is not None and not async_reads:
+                        training_stream.wait_stream(caller_stream)
+            if pending_reports:
+                publish_ready_reports()
+
+        # Only the final drain may wait on a report copy
+        if pending_reports:
+            pending_reports[-1][0].synchronize()
+            publish_ready_reports()
 
         # Keep the fitted network and the data needed to apply it
         if training_stream is not None:
