@@ -6,6 +6,8 @@ from collections import Counter
 from operator import itemgetter
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 from typing import TypedDict
 
 
@@ -28,6 +30,103 @@ class FitTrace(TypedDict):
     replays_per_interval: int
     during_redraw: ReplayTiming | None
     outside_redraw: ReplayTiming | None
+
+
+def export_fit_trace(profiler, path: Path, anchor_ns: int, chart_spans: list[tuple[int, int]],
+                     *, chart_event='live plot redraw') -> None:
+    """Align notebook callback timestamps with the CUDA profiler timeline. """
+    profiler.export_chrome_trace(str(path))
+    trace = json.loads(path.read_bytes())
+    events = trace['traceEvents']
+    anchor = next((event for event in events if event.get('name') == 'live fit clock anchor'
+                   and event['ph'] == 'X'), None)
+    if anchor is None:
+        raise ValueError('The profiler did not record the fit clock anchor.')
+
+    thread = {'pid': anchor['pid'], 'tid': -1}
+    events.append({'ph': 'M', 'name': 'thread_name', **thread, 'args': {'name': 'Notebook chart'}})
+    events.extend({'ph': 'X', 'name': chart_event, 'cat': 'notebook', **thread,
+                   'ts': anchor['ts'] + (start - anchor_ns) / 1000, 'dur': (end - start) / 1000}
+                  for start, end in chart_spans)
+    path.write_text(json.dumps(trace), encoding='utf-8')
+
+
+class CudaFitTrace:
+    """Profiler and chart-send timestamps for one fit. """
+
+    def __init__(self, device):
+        """Enable tracing only for a fit on an available CUDA device. """
+        import torch
+
+        self.cuda_available = torch.device(device).type == 'cuda' and torch.cuda.is_available()
+        self.profiler = None
+        self.anchor_ns = None
+        self.send_spans: list[tuple[int, int]] = []
+
+    def wrap_fit(self, fit):
+        """Return a fit callable that profiles the worker thread. """
+        if not self.cuda_available:
+            return fit
+
+        import torch
+
+        def profile_fit(publish_report):
+            """Record the clock anchor and run the fit under the CUDA profiler. """
+            activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+            with torch.profiler.profile(activities=activities) as profiler:
+                with torch.profiler.record_function('live fit clock anchor'):
+                    self.anchor_ns = perf_counter_ns()
+                result = fit(publish_report)
+            self.profiler = profiler
+            return result
+
+        return profile_fit
+
+    def wrap_plotly_send(self, update_chart):
+        """Return a chart callback that timestamps sends from the notebook thread. """
+        if not self.cuda_available or update_chart is None:
+            return update_chart
+
+        def time_plotly_send(reports):
+            """Time one call to the existing chart callback. """
+            start = perf_counter_ns()
+            update_chart(reports)
+            self.send_spans.append((start, perf_counter_ns()))
+
+        return time_plotly_send
+
+    def summarize(self) -> str:
+        """Return the stall summary and discard the temporary Chrome trace. """
+        if not self.cuda_available:
+            return 'CUDA stall check skipped. The fit needs an available CUDA device.'
+        if self.profiler is None or self.anchor_ns is None:
+            return 'CUDA stall check inconclusive. No completed fit was profiled.'
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'fit_trace.json'
+            try:
+                export_fit_trace(self.profiler, path, self.anchor_ns, self.send_spans, chart_event='Plotly send')
+                return summarize_plotly_trace(path)
+            except ValueError as error:
+                return f'CUDA stall check inconclusive. {error}'
+            finally:
+                self.profiler = None
+
+
+def _read_trace_categories(path: Path) -> dict[str, list[dict]]:
+    """Group complete Chrome trace events by category. """
+    events = json.loads(path.read_bytes())['traceEvents']
+    by_category: dict[str, list[dict]] = {}
+    for event in events:
+        if event.get('ph') == 'X' and 'cat' in event:
+            by_category.setdefault(event['cat'], []).append(event)
+    return by_category
+
+
+def _fit_reports(by_category: dict[str, list[dict]]) -> list[dict]:
+    """Return CPU report markers in order, skipping the first report. """
+    return sorted((event for event in by_category.get('user_annotation', [])
+                   if event['name'] == 'fit report metrics'), key=itemgetter('ts'))[1:]
 
 
 def _report_calls(reports: list[dict], cpu_ops: list[dict], calls: list[dict]) -> list[list[dict]]:
@@ -88,15 +187,8 @@ def _replay_timing(windows: list[tuple[float, float]], gpu_spans: list[tuple[flo
 
 def read_fit_trace(path: Path) -> FitTrace:
     """Read Chrome trace events and compare equal replay intervals during and outside redraw. """
-    events = json.loads(path.read_bytes())['traceEvents']
-    by_category: dict[str, list[dict]] = {}
-    for event in events:
-        if event.get('ph') == 'X' and 'cat' in event:
-            by_category.setdefault(event['cat'], []).append(event)
-
-    # GPU copies of the report annotation do not represent additional checkpoints
-    reports = sorted((event for event in by_category.get('user_annotation', [])
-                      if event['name'] == 'fit report metrics'), key=itemgetter('ts'))[1:]
+    by_category = _read_trace_categories(path)
+    reports = _fit_reports(by_category)
     calls = by_category.get('cuda_runtime', []) + by_category.get('cuda_driver', [])
     report_calls = _report_calls(reports, by_category.get('cpu_op', []), calls)
     copies = by_category.get('gpu_memcpy', [])
@@ -138,3 +230,39 @@ def read_fit_trace(path: Path) -> FitTrace:
             'redraw_ms': [(end - start) / 1000 for start, end in steady_redraws],
             'replays_per_interval': replays_per_interval, 'during_redraw': _replay_timing(during, gpu_spans),
             'outside_redraw': _replay_timing(outside, gpu_spans)}
+
+
+def summarize_plotly_trace(path: Path) -> str:
+    """Compare GPU idle gaps in steady report intervals with and without Plotly sends. """
+    by_category = _read_trace_categories(path)
+    report_starts = [event['ts'] for event in _fit_reports(by_category)]
+    calls = by_category.get('cuda_runtime', []) + by_category.get('cuda_driver', [])
+    capture_end = max((event['ts'] + event['dur'] for event in calls if 'GraphInstantiate' in event['name']),
+                      default=float('-inf'))
+    intervals = [(start, end) for start, end in zip(report_starts, report_starts[1:]) if capture_end <= start < end]
+    if not intervals:
+        return 'CUDA stall check inconclusive. No complete training report intervals after startup.'
+
+    first_start, last_end = intervals[0][0], intervals[-1][1]
+    kernels = by_category.get('kernel', [])
+    if not any(event['ts'] < last_end and event['ts'] + event['dur'] > first_start for event in kernels):
+        return 'CUDA stall check inconclusive. No CUDA kernels were captured in the measured intervals.'
+
+    # Include short sends that overlap a report interval and exclude the final chart flush
+    sends = [(event['ts'], event['ts'] + event['dur']) for event in by_category.get('notebook', [])
+             if event['name'] == 'Plotly send' and first_start <= event['ts'] < last_end]
+    with_sends, between_sends = [], []
+    for start, end in intervals:
+        group = with_sends if any(a < end and start < b for a, b in sends) else between_sends
+        group.append((start, end))
+
+    gpu_spans = _merge_gpu_spans(kernels + by_category.get('gpu_memcpy', []) + by_category.get('gpu_memset', []))
+    lines = [f'CUDA stall check | Plotly sends in measured intervals = {len(sends)}',
+             f'{"Report intervals":<28} {"Count":>5} {"Longest GPU idle gap":>21}']
+    for label, group in (('Intervals with Plotly sends', with_sends), ('Intervals between sends', between_sends)):
+        timing = _replay_timing(group, gpu_spans)
+        gap = f"{timing['longest_idle_ms']:.3f} ms" if timing is not None else 'unavailable'
+        lines.append(f'{label:<28} {len(group):>5} {gap:>21}')
+    if not with_sends or not between_sends:
+        lines.append('Plotly comparison inconclusive. Both groups need at least one interval.')
+    return '\n'.join(lines)
