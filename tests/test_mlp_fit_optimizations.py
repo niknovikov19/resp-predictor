@@ -18,6 +18,7 @@ from io_fit.experiments.sigmoid_fit.benchmark import MODEL_PARAMS, PRED_PARAMS, 
 from io_fit.experiments.sigmoid_fit.fit import prepare_samples, run_fit
 from io_fit.experiments.sigmoid_fit.plot_trace import CudaFitTrace, read_fit_trace, summarize_plotly_trace
 from io_fit.experiments.sigmoid_fit.plotly_live import FitChart
+from utils.live_plot import NOTEBOOK_OVERLAP_BATCHES, NotebookOutputChart
 
 
 BASELINE = {
@@ -156,6 +157,45 @@ class TestMLPFitOptimizations(TestCase):
                     self.assert_fits_close(actual, blocking)
 
 
+def _plotly_messages(slot):
+    """Read the message payloads from a mocked notebook output slot. """
+    return [json.loads(line.strip().removeprefix('const message = ').removesuffix(';'))
+            for call in slot.update.call_args_list for line in call.args[0].data.splitlines()
+            if line.strip().startswith('const message = ')]
+
+
+class TestNotebookOutputChart(TestCase):
+    def test_long_trial_uses_one_slot_and_sends_full_history(self):
+        with patch('utils.live_plot.display') as display:
+            chart = NotebookOutputChart([{'name': 'Trace'}], {})
+            chart.start_trial()
+            for i in range(1000):
+                chart.append([i // 2], [[i]], customdata=[[i * 2]])
+            chart.finish_trial(1000, 499)
+            chart.start_trial()
+            chart.append([0, 0], [[float('inf'), 7]])
+            chart.finish_trial(2, 0)
+
+        self.assertEqual(display.call_count, 2)
+        self.assertEqual(display.call_args.kwargs, {'display_id': True})
+        messages = _plotly_messages(display.return_value)
+        self.assertEqual(len(messages), 1005)
+        self.assertEqual(messages[0], {'type': 'start', 'trial': 1})
+        for i, msg in enumerate(messages[1:1001]):
+            offset = max(0, i + 1 - NOTEBOOK_OVERLAP_BATCHES)
+            self.assertEqual(msg['offset'], offset)
+            self.assertEqual(msg['steps'], [j // 2 for j in range(offset, i + 1)])
+            self.assertEqual(msg['values'], [list(range(offset, i + 1))])
+        final = messages[1001]
+        self.assertEqual(final['checkpoints'], 1000)
+        self.assertEqual(final['values'], [list(range(1000))])
+        self.assertEqual(final['customdata'], [[i * 2 for i in range(1000)]])
+        self.assertEqual(messages[1002], {'type': 'start', 'trial': 2})
+        self.assertEqual(messages[1003]['offset'], 0)
+        self.assertEqual(messages[1004]['steps'], [0, 0])
+        self.assertEqual(messages[1004]['values'], [[None, 7]])
+
+
 class TestLiveFit(IsolatedAsyncioTestCase):
     async def test_plot_toggle_preserves_fit_and_draws_png_and_plotly(self):
         sample_params = {**SAMPLE_PARAMS, 'n_train': 12, 'n_test': 6}
@@ -185,13 +225,15 @@ class TestLiveFit(IsolatedAsyncioTestCase):
             chart.finish_trial(plotly['history'])
         outputs = [call.args[0].data for call in display.call_args_list]
         self.assertIn('renderChart', outputs[0])
-        messages = [json.loads(line.strip().removeprefix('const message = ').removesuffix(';'))
-                    for output in outputs[1:] for line in output.splitlines()
-                    if line.strip().startswith('const message = ')]
+        self.assertEqual(len(outputs), 2)
+        messages = _plotly_messages(display.return_value)
         self.assertEqual(messages[0]['type'], 'start')
         self.assertTrue(any(message['type'] == 'points' for message in messages))
         self.assertEqual(messages[-1]['type'], 'finish')
         self.assertEqual(messages[-1]['checkpoints'], len(plotly['history']))
+        self.assertEqual(messages[-1]['steps'], [row['epoch'] for row in plotly['history']])
+        self.assertEqual(len(messages[-1]['values']), 5)
+        self.assertEqual(messages[-1]['customdata'][2], [row['jacobian_norm_sq'] for row in plotly['history']])
 
         for actual in (png, plotly):
             self.assertEqual(actual['updates'], baseline['updates'])

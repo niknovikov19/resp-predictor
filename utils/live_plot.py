@@ -1,6 +1,7 @@
 """Live Plotly charts with batched notebook updates. """
 
 import json
+from collections import deque
 from collections.abc import Callable, Sequence
 from math import isfinite
 from uuid import uuid4
@@ -19,6 +20,8 @@ const Plotly = (() => {
 })();
 """
 
+NOTEBOOK_OVERLAP_BATCHES = 16
+
 RENDER_CHART_JS = r"""
 function renderChart(el, { traces, layout, step_label: stepLabel }) {
     const graph = document.createElement('div');
@@ -36,6 +39,8 @@ function renderChart(el, { traces, layout, step_label: stepLabel }) {
     let lastBatch = 0;
     let finishedTrial = 0;
     let liveRedraws = 0;
+    let drawnPoints = 0;
+    let hasGap = false;
     const ready = Plotly.newPlot(
         graph, traces.map(trace => ({ ...trace, x: [], y: [], customdata: [] })),
         layout, { responsive: true, displaylogo: false },
@@ -59,10 +64,11 @@ function renderChart(el, { traces, layout, step_label: stepLabel }) {
         return graph.data.every(trace => trace.x.length === count && (trace.x.at(-1) ?? null) === lastStep);
     }
 
-    function showFinished(complete, restored = false) {
+    function showFinished(complete, restored = false, beforeFinish = null) {
         status.textContent = (complete ? 'Complete' : 'Missing checkpoints') +
             ' | Plotly trial ' + trial + ' | ' + graph.data[0].x.length + ' checkpoints' +
             ' | ' + liveRedraws + ' redraws before finish message' +
+            (beforeFinish === null ? '' : ' | ' + beforeFinish + ' checkpoints drawn before finish') +
             (restored ? ' | Chart restored after fit' : '');
     }
 
@@ -74,6 +80,8 @@ function renderChart(el, { traces, layout, step_label: stepLabel }) {
             trial = message.trial;
             lastBatch = 0;
             liveRedraws = 0;
+            drawnPoints = 0;
+            hasGap = false;
             await Plotly.restyle(graph, {
                 x: emptyColumns(), y: emptyColumns(), customdata: emptyColumns(),
             }, indices);
@@ -86,10 +94,16 @@ function renderChart(el, { traces, layout, step_label: stepLabel }) {
             if (message.batch <= lastBatch) return;
             await Plotly.extendTraces(graph, traceValues(message), indices);
             lastBatch = message.batch;
+            hasGap ||= Boolean(message.has_gap);
+            drawnPoints += message.steps.length - Number(Boolean(message.has_gap));
             if (trial > finishedTrial) liveRedraws += 1;
             if (active) status.textContent = 'Plotly trial ' + trial + ' | ' + stepLabel + ' ' + message.steps.at(-1);
         } else if (message.type === 'finish') {
-            showFinished(hasAllPoints(message.checkpoints, message.last_step));
+            // Fill any gaps left by skipped messages or a recreated chart
+            if (message.steps && (hasGap || !hasAllPoints(message.checkpoints, message.last_step))) {
+                await Plotly.restyle(graph, traceValues(message), indices);
+            }
+            showFinished(hasAllPoints(message.checkpoints, message.last_step), false, message.before_finish);
         }
     }
 
@@ -103,7 +117,10 @@ function renderChart(el, { traces, layout, step_label: stepLabel }) {
         ready,
         receive(message) {
             // Count redraws finished before the frontend received the finish marker
-            if (message.type === 'finish') finishedTrial = Math.max(finishedTrial, message.trial);
+            if (message.type === 'finish') {
+                finishedTrial = Math.max(finishedTrial, message.trial);
+                if (message.steps) message = {...message, before_finish: trial === message.trial ? drawnPoints : 0};
+            }
             enqueue(() => update(message));
         },
         restore(fit) {
@@ -181,44 +198,96 @@ def _finite_columns(columns) -> list[list[Number | None]]:
 
 
 class NotebookOutputChart(ChartUpdates):
-    """Live Plotly chart with updates delivered as ordinary notebook outputs. """
+    """Live Plotly chart with one replaceable notebook output for point updates. """
 
     def __init__(self, traces: Sequence[dict], layout: dict, *, step_label='Step'):
         """Display an empty figure using the supplied Plotly traces and layout. """
         super().__init__(len(traces), self._display_message)
-        self._channel = _script_json(f'livePlot_{uuid4().hex}')
+        self._batch_starts = deque(maxlen=NOTEBOOK_OVERLAP_BATCHES)
+        self._reset_history()
+        key = _script_json(f'livePlot_{uuid4().hex}')
+        self._channel_js = f'window[{key}] ??= {{trial: 0, nextPoint: 0, batches: []}}'
         config = _script_json({'traces': list(traces), 'layout': layout, 'step_label': step_label})
         display(HTML(f"""
 <div></div>
 <script>
 (() => {{
     const el = document.currentScript.parentElement.firstElementChild;
-    const key = {self._channel};
-    const channel = window[key] ??= {{trial: 0, messages: new Map()}};
+    const channel = {self._channel_js};
     channel.chart?.dispose();
     {PLOTLY_JS}
     {RENDER_CHART_JS}
     const chart = channel.chart = renderChart(el, {config});
     chart.ready.catch(() => {{}});
-    for (const message of channel.messages.values()) chart.receive(message);
+    if (channel.trial) chart.receive({{type: 'start', trial: channel.trial}});
+    for (const batch of channel.batches) chart.receive(batch);
+    if (channel.finish) chart.receive(channel.finish);
 }})();
 </script>
 """))
+        self._slot = display(Javascript('void 0;'), display_id=True)
+
+    def _reset_history(self) -> None:
+        """Clear the checkpoint columns and recent batch positions. """
+        self._batch_starts.clear()
+        self._steps = []
+        self._values = [[] for _ in range(self._trace_count)]
+        self._customdata = [[] for _ in range(self._trace_count)]
+
+    def _point_window(self, start) -> dict:
+        """Return all checkpoint columns from the given position onward. """
+        return {'offset': start, 'steps': self._steps[start:],
+                'values': [column[start:] for column in self._values],
+                'customdata': [column[start:] for column in self._customdata]}
 
     def _display_message(self, message: dict) -> None:
-        """Send an update that the frontend can replay if it recreates the chart output. """
-        display(Javascript(f"""
+        """Replace the notebook slot with recent points or the completed history. """
+        if message['type'] == 'start':
+            self._reset_history()
+        elif message['type'] == 'points':
+            # Keep history for the final snapshot and repeat the most recent batches during the fit
+            self._batch_starts.append(len(self._steps))
+            self._steps.extend(message['steps'])
+            for columns, name in ((self._values, 'values'), (self._customdata, 'customdata')):
+                for column, added in zip(columns, message[name]):
+                    column.extend(added)
+            message.update(self._point_window(self._batch_starts[0]))
+        else:
+            message.update(self._point_window(0))
+
+        self._slot.update(Javascript(f"""
 (() => {{
-    const channel = window[{self._channel}] ??= {{trial: 0, messages: new Map()}};
+    const channel = {self._channel_js};
     const message = {_script_json(message)};
     if (message.trial < channel.trial) return;
+
+    // The start update can be replaced before the frontend executes it
     if (message.trial > channel.trial) {{
         channel.trial = message.trial;
-        channel.messages.clear();
+        channel.nextPoint = 0;
+        channel.batches = [];
+        channel.finish = null;
+        channel.chart?.receive({{type: 'start', trial: channel.trial}});
     }}
-    const id = message.type + (message.batch ?? '');
-    if (channel.messages.has(id)) return;
-    channel.messages.set(id, message);
-    channel.chart?.receive(message);
+    if (channel.finish) return;
+
+    if (message.type === 'finish') {{
+        channel.finish = message;
+        channel.batches = [];
+        channel.chart?.receive(message);
+    }} else if (message.type === 'points') {{
+        // Point positions are independent of x-values and shared by all traces
+        const end = message.offset + message.steps.length;
+        if (end <= channel.nextPoint) return;
+        const skip = Math.max(0, channel.nextPoint - message.offset);
+        const hasGap = message.offset > channel.nextPoint;
+        const takeNew = column => hasGap ? [null, ...column] : column.slice(skip);
+        const batch = {{type: 'points', trial: message.trial, batch: message.batch, has_gap: hasGap,
+            steps: takeNew(message.steps), values: message.values.map(takeNew),
+            customdata: message.customdata.map(takeNew)}};
+        channel.nextPoint = end;
+        channel.batches.push(batch);
+        channel.chart?.receive(batch);
+    }}
 }})();
 """))

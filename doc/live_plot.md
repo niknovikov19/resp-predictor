@@ -35,7 +35,9 @@ Plotly builds the legend from the trace names. To add panels, define their axes 
 
 ## How updates reach the screen
 
-The kernel first sends HTML with the Plotly bundle and chart setup. It then sends small JavaScript outputs containing the new point batches. With a Colab kernel in VS Code, those outputs travel over the notebook's existing kernel connection to the VS Code notebook webview on your computer. The webview runs Plotly and appends each batch to the existing chart.
+The kernel sends HTML with the Plotly bundle and chart setup, then opens one JavaScript output slot. Each update replaces that slot using its IPython display ID. With a Colab kernel in VS Code, the updates travel over the existing kernel connection to VS Code on your computer. VS Code runs Plotly and appends points to the chart. Reusing the slot keeps the cell's output count fixed during training.
+
+An update carries the newest batch and up to 15 preceding batches. VS Code can replace an update before its JavaScript runs. A later update can recover checkpoints that are still within the overlap. The chart uses checkpoint positions to draw each point once. After a longer interruption, it draws the newest points with a break where data is missing. The final update includes all checkpoints and fills any remaining gaps. The chart status gives the final count and the count drawn before that update arrived.
 
 The fit runs in a background worker on the kernel machine and hands completed CPU reports to the notebook cell. For a GPU fit, the training code handles GPU-to-CPU reads before publishing those reports. The notebook sends updates on its plot interval. A live send counts a batch sent during fitting. The chart counts redraws that completed before the frontend received its finish message. A redraw can add several checkpoints.
 
@@ -47,6 +49,4 @@ Run **Fit the predictor** to open a live Plotly chart in the cell output and sta
 
 On a CUDA kernel, set `TRACE_CUDA = True` to include a GPU idle-gap summary after the fit. It compares training report intervals that overlap a Plotly send with intervals between sends. The profiler measures the kernel-side sends. VS Code still renders the chart locally. Profiling changes the fit timing, so use `TRACE_CUDA = False` for ordinary timing runs.
 
-The shared implementation was checked with a local CPU fit and with live updates in Chrome. The earlier notebook-output implementation was tested in VS Code with a Colab GPU kernel. The extracted version still needs that GPU check.
-
-The chart depends on the frontend executing JavaScript outputs in a shared page. Check that the synthetic example updates during execution before using another frontend. See the [Colab setup](colab.md) for upload instructions.
+The chart depends on the frontend executing JavaScript outputs in a shared page. To check a frontend, run **Check 1,000 live updates** in the [plotting benchmark notebook](../dev_scratch/colab_live_plot.ipynb). Watch for updates past 500 and a final count of 1,000. See the [Colab setup](colab.md) for upload instructions.

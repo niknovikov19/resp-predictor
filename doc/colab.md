@@ -18,4 +18,6 @@ git archive --format=zip -o colab_project.zip HEAD
 
 ## Run the plotting benchmark
 
-Open [colab_live_plot.ipynb](../dev_scratch/colab_live_plot.ipynb) in VS Code. Upload `dev_scratch/colab_live_plot.zip` to the Colab runtime's `/content` folder. Run the cell starting with `import hashlib`, then **Trial settings shared by the timing benchmark and CUDA trace**, then **Time each optimization with plotting off and Plotly**.
+Open [colab_live_plot.ipynb](../dev_scratch/colab_live_plot.ipynb) in VS Code with a Colab GPU kernel. Upload `dev_scratch/colab_live_plot.zip` to `/content`. Restart the Python kernel if it loaded a previous ZIP, then choose **Run All**.
+
+The notebook checks that chart redraws continue past 500 sends and compares fit times with plotting off, previous Plotly, and updated Plotly. On a local kernel, run **Check 1,000 live updates** on its own with the repository open in VS Code.
